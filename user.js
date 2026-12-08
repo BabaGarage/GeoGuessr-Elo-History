@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoGuessr Elo History
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      2.0.1
 // @description  View your GeoGuessr Elo rating history in an interactive chart.
 // @author       BabaGarage
 // @match        https://www.geoguessr.com/*
@@ -10,21 +10,28 @@
 // @require      https://update.greasyfork.org/scripts/607356/2010847/New%20Geoguessr%20Styles%20Scan.js
 // @require      https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js
 // @grant        none
+// @downloadURL https://update.greasyfork.org/scripts/609775/GeoGuessr%20Elo%20History.user.js
+// @updateURL https://update.greasyfork.org/scripts/609775/GeoGuessr%20Elo%20History.meta.js
 // ==/UserScript==
+
+/* Charts: TradingView Lightweight Charts(TM), Apache License 2.0, https://www.tradingview.com/
+   The on-chart logo is hidden; the required link to TradingView is shown in the modal footer instead. */
 
 (function () {
 'use strict';
 
-/*
- * Database integration is based on the data structures used by
- * “GeoGuessr head-to-head duel statistics” by irrational (MIT):
- * https://greasyfork.org/en/scripts/550251-geoguessr-head-to-head-duel-statistics
- */
+console.log('[Rating graph] v2.0.1 loaded');
 
-const DATABASE_MIN_VERSION = 5;
-const DATABASE_MIN_TEAM_DUELS_VERSION = 6;
-const DUELS_STATISTICS_URL = 'https://greasyfork.org/en/scripts/550251-geoguessr-head-to-head-duel-statistics';
+/* ------------------------------------------------------------------ *
+ *  Constants
+ * ------------------------------------------------------------------ */
+
 const MODAL_HOST_ID = '__userscript_rating_modal';
+const HISTORY_DB_PREFIX = 'userscript_rating_history_';
+const LEGACY_DB_NAME = 'userscript_duels';          // database of "head-to-head duel statistics", imported once
+const DUEL_DOWNLOAD_SPACING_MS = 300;               // pause between duel downloads, to stay under rate limits
+const AUTO_SYNC_INTERVAL_MS = 60 * 60 * 1000;       // background update at most once an hour
+const MODAL_SYNC_INTERVAL_MS = 10 * 60 * 1000;      // opening the modal updates if data is older than this
 
 const MODES = ['overall', 'StandardDuels', 'NoMoveDuels', 'NmpzDuels'];
 const RANGES = [
@@ -38,79 +45,318 @@ const RANGES = [
 const FONT = '"Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 const ACCENT = '#f6c945';
 
-const openDB = async () => {
-    const request = indexedDB.open('userscript_duels');
-    return new Promise((resolve, reject) => {
-        request.onsuccess = (event) => {
-            const db = event.target.result;
-            db.version >= DATABASE_MIN_VERSION ? resolve(db) : reject();
-        };
-        request.onerror = () => reject();
-    });
-};
+/* ------------------------------------------------------------------ *
+ *  Network: GeoGuessr API
+ * ------------------------------------------------------------------ */
 
-const fetchUserId = () => {
-    return fetch('https://www.geoguessr.com/api/v3/profiles')
-           .then(response => response.json())
-           .then(json => json.user.id);
-};
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const getGames = (db, userId, timeFrom, timeTo, gameMode = null, partner = null,
-                  reverse = false, maxGames = null) =>
-{
-    return new Promise(resolve => {
-        const tx = db.transaction(`${partner ? 'team' : ''}duels_${userId}`, 'readonly');
-        const duelsStore = tx.objectStore(`${partner ? 'team' : ''}duels_${userId}`);
-
-        let index, keyRange;
-        if (! partner) {
-            if (gameMode) {
-                index = duelsStore.index('timeGameModeIndex');
-                keyRange = IDBKeyRange.bound([gameMode, timeFrom], [gameMode, timeTo]);
-            } else {
-                index = duelsStore.index('timeIndex');
-                keyRange = IDBKeyRange.bound(timeFrom, timeTo);
-            }
-        } else {
-            index = duelsStore.index('timePartnerIndex');
-            keyRange = IDBKeyRange.bound([partner, timeFrom], [partner, timeTo]);
+const fetchJSON = async (url, retryDelay = 10000, maxRetries = 8) => {
+    for (let attempt = 0; ; attempt++) {
+        let response = null;
+        try {
+            response = await fetch(url, { credentials: 'include' });
+        } catch (e) {
+            // GeoGuessr's 429 responses often lack CORS headers, so a rate limit can look like a network error.
         }
-        const games = [];
-        const cursorRequest = index.openCursor(keyRange, reverse ? 'prev' : 'next');
-        let lastGameId = null;
-        cursorRequest.onsuccess = (event) => {
-            const cursor = event.target.result;
-            if (cursor) {
-                if (! (partner && cursor.value.gameId == lastGameId)) games.push(cursor.value);
-                lastGameId = cursor.value.gameId;
-                if (! maxGames || games.length < maxGames) {
-                    cursor.continue();
-                } else {
-                    resolve(games);
-                }
-            } else {
-                resolve(games);
-            }
-        };
-    });
+        if (response && response.ok) return response.json();
+        // Permanent failures (e.g. a duel that no longer exists): nothing to retry.
+        if (response && response.status >= 400 && response.status < 500 && response.status != 429) return null;
+        if (attempt >= maxRetries) throw new Error(response ? `HTTP ${response.status}` : 'network error');
+        await delay(retryDelay);
+    }
 };
 
-const collectAllGames = async (db, userId, partner = null) => {
-    // https://262.ecma-international.org/15.0/#sec-time-values-and-time-range
-    const fromDate = new Date(-8640000000000000);
-    const toDate = new Date();
-    const games = { overall: await getGames(db, userId, fromDate, toDate, null, partner) };
-    for (const mode of ['StandardDuels', 'NoMoveDuels', 'NmpzDuels']) {
-        games[mode] = partner ? [] : await getGames(db, userId, fromDate, toDate, mode);
+let userIdPromise = null;
+const fetchUserId = () => {
+    if (! userIdPromise) {
+        userIdPromise = fetchJSON('https://www.geoguessr.com/api/v3/profiles', 2000, 2).then(json => {
+            if (! json || ! json.user || ! json.user.id) throw new Error('not logged in');
+            return json.user.id;
+        }).catch(error => {
+            userIdPromise = null;
+            throw error;
+        });
+    }
+    return userIdPromise;
+};
+
+const fetchFeed = (userId, fromDate) => {
+    /* Pagination tokens are a base64-encoded DynamoDB LastEvaluatedKey that holds the date of the next page,
+       which lets us start reading the activity feed at any date we like. */
+    const token = btoa(JSON.stringify({
+        HashKey: { S: `${userId}_activity` },
+        Created: { S: fromDate.toISOString() } }));
+    return fetchJSON(`https://www.geoguessr.com/api/v4/feed/private?paginationToken=${token}`);
+};
+
+const fetchDuel = (duelId) => fetchJSON(`https://game-server.geoguessr.com/api/duels/${duelId}`);
+
+// Solo ranked duels found in one page of the activity feed
+const collectFeedGames = (feed) => {
+    const games = [];
+    const add = (payload, time) => {
+        if (payload && payload.gameMode == 'Duels' && payload.gameId) {
+            games.push({ gameId: payload.gameId, time: new Date(time), gameMode: payload.competitiveGameMode });
+        }
+    };
+    for (const entry of feed.entries || []) {
+        let payload;
+        try { payload = JSON.parse(entry.payload); } catch (e) { continue; }
+        if (entry.type == 7) {                 // a list of duels
+            for (const game of payload) if (game.type == 6) add(game.payload, game.time);
+        } else if (entry.type == 6) {          // a single duel
+            add(payload, entry.time);
+        }
     }
     return games;
 };
 
-const extremalGameDate = async (db, userId, getLatest = false, partner = null) => {
-    const extremalGame = await getGames(db, userId, new Date(-8640000000000000), new Date(),
-                                        null, partner, getLatest, 1);
-    return extremalGame.length > 0 ? extremalGame[0].time : null;
+// Our rating before/after one duel; null if the rating system did not report it
+const extractRatings = (duel, userId) => {
+    const players = (duel.teams || []).flatMap(team => team.players || []);
+    const us = players.find(player => player.playerId == userId);
+    const progress = us && us.progressChange && us.progressChange.rankedSystemProgress;
+    if (! progress || progress.ratingAfter == null) return null;
+    return {
+        ratingBefore: progress.ratingBefore,
+        ratingAfter: progress.ratingAfter,
+        modeRatingBefore: progress.gameModeRatingBefore,
+        modeRatingAfter: progress.gameModeRatingAfter,
+    };
 };
+
+/* ------------------------------------------------------------------ *
+ *  Storage: our own IndexedDB (one database per user)
+ * ------------------------------------------------------------------ */
+
+const idbRequest = (request) => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+});
+const idbDone = (tx) => new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+});
+
+const dbPromises = new Map();
+const getHistoryDB = (userId) => {
+    if (! dbPromises.has(userId)) {
+        dbPromises.set(userId, new Promise((resolve, reject) => {
+            const request = indexedDB.open(HISTORY_DB_PREFIX + userId, 1);
+            request.onupgradeneeded = () => {
+                const db = request.result;
+                db.createObjectStore('games', { keyPath: 'gameId' }).createIndex('timeIndex', 'time');
+                db.createObjectStore('meta', { keyPath: 'key' });
+            };
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => { dbPromises.delete(userId); reject(request.error); };
+        }));
+    }
+    return dbPromises.get(userId);
+};
+
+const getSyncState = async (db) => {
+    const state = await idbRequest(db.transaction('meta').objectStore('meta').get('sync'));
+    return state || { key: 'sync', jobs: [], started: false, imported: false, lastSync: 0 };
+};
+
+const putSyncState = async (db, state) => {
+    const tx = db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put(state);
+    await idbDone(tx);
+};
+
+const knownTimeRange = async (db) => {
+    const edge = async (direction) => {
+        const index = db.transaction('games').objectStore('games').index('timeIndex');
+        const cursor = await idbRequest(index.openCursor(null, direction));
+        return cursor ? cursor.value.time.getTime() : null;
+    };
+    return { oldest: await edge('next'), newest: await edge('prev') };
+};
+
+// Rated games, oldest first
+const loadGames = async () => {
+    const userId = await fetchUserId();
+    const db = await getHistoryDB(userId);
+    const records = await idbRequest(db.transaction('games').objectStore('games').index('timeIndex').getAll());
+    return records.filter(record => record.ratingAfter != null);
+};
+
+/* One-time import of the games already collected by "head-to-head duel statistics",
+   so they don't have to be downloaded again. */
+const importLegacyHistory = async (db, userId) => {
+    if (! indexedDB.databases) return 0;
+    const names = (await indexedDB.databases()).map(info => info.name);
+    if (! names.includes(LEGACY_DB_NAME)) return 0;
+
+    const legacy = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(LEGACY_DB_NAME);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+    try {
+        const storeName = `duels_${userId}`;
+        if (! legacy.objectStoreNames.contains(storeName)) return 0;
+        const old = await idbRequest(legacy.transaction(storeName).objectStore(storeName).getAll());
+        const tx = db.transaction('games', 'readwrite');
+        let count = 0;
+        for (const duel of old) {
+            if (duel.ourEloAfter == null) continue;
+            tx.objectStore('games').put({
+                gameId: duel.gameId,
+                time: duel.time,
+                gameMode: duel.gameMode,
+                ratingBefore: duel.ourEloBefore,
+                ratingAfter: duel.ourEloAfter,
+                modeRatingBefore: duel.ourModeEloBefore,
+                modeRatingAfter: duel.ourModeEloAfter,
+            });
+            count++;
+        }
+        await idbDone(tx);
+        console.log(`[Rating graph] imported ${count} games from the existing duels database`);
+        return count;
+    } finally {
+        legacy.close();
+    }
+};
+
+/* ------------------------------------------------------------------ *
+ *  Sync: download new duels into our database
+ *
+ *  The activity feed is read from newest to oldest in pages. Unfinished work is kept as a
+ *  list of "jobs" {from, to}: walk the feed down from `from` until reaching date `to`
+ *  (or the very end of the feed when `to` is null). Jobs survive closing the tab, so an
+ *  interrupted first download simply continues next time.
+ * ------------------------------------------------------------------ */
+
+const sync = { running: false, added: 0, error: null };
+const syncListeners = new Set();
+const emitSync = () => {
+    for (const listener of syncListeners) {
+        try { listener(sync); } catch (e) { console.error(e); }
+    }
+};
+const syncChannel = new BroadcastChannel('userscript_rating_history');
+
+const syncHistory = async (db, userId) => {
+    const state = await getSyncState(db);
+
+    if (! state.imported) {
+        try {
+            await importLegacyHistory(db, userId);
+        } catch (e) {
+            console.warn('[Rating graph] could not import the existing database', e);
+        }
+        state.imported = true;
+    }
+
+    const { oldest, newest } = await knownTimeRange(db);
+    const now = Date.now();
+    if (! state.started) {
+        state.started = true;
+        if (newest == null) {
+            state.jobs.push({ from: now, to: null });
+        } else {
+            state.jobs.push({ from: now, to: newest });      // games since the imported data
+            state.jobs.push({ from: oldest, to: null });     // anything older than the imported data
+        }
+    } else {
+        state.jobs.unshift({ from: now, to: newest });
+    }
+    await putSyncState(db, state);
+
+    const known = new Set(await idbRequest(db.transaction('games').objectStore('games').getAllKeys()));
+
+    while (state.jobs.length) {
+        const job = state.jobs[0];
+        const feed = await fetchFeed(userId, new Date(job.from));
+        if (! feed) throw new Error('could not load the activity feed');
+
+        const records = [];
+        const commit = async () => {
+            const tx = db.transaction(['games', 'meta'], 'readwrite');
+            for (const record of records) tx.objectStore('games').put(record);
+            tx.objectStore('meta').put(state);
+            await idbDone(tx);
+            records.length = 0;
+        };
+
+        try {
+            for (const game of collectFeedGames(feed)) {
+                if (known.has(game.gameId)) continue;
+                const startedAt = Date.now();
+                const duel = await fetchDuel(game.gameId);
+                const ratings = duel ? extractRatings(duel, userId) : null;
+                // Games without ratings are stored as stubs so they aren't requested again.
+                records.push({ ...game, ...(ratings || { skipped: true }) });
+                known.add(game.gameId);
+                sync.added++;
+                emitSync();
+                await delay(Math.max(0, DUEL_DOWNLOAD_SPACING_MS - (Date.now() - startedAt)));
+            }
+        } catch (error) {
+            if (records.length) await commit();    // keep what we already downloaded on this page
+            throw error;
+        }
+
+        let next = null;
+        if (feed.paginationToken) {
+            next = new Date(JSON.parse(atob(feed.paginationToken)).Created.S).getTime();
+        }
+        const finished = next == null || next >= job.from || (job.to != null && next <= job.to);
+        if (finished) state.jobs.shift();
+        else job.from = next;
+        await commit();
+    }
+
+    state.lastSync = Date.now();
+    await putSyncState(db, state);
+};
+
+const runSync = async () => {
+    if (sync.running) return;
+    sync.running = true;
+    sync.added = 0;
+    sync.error = null;
+    emitSync();
+
+    let didSync = false;
+    try {
+        await navigator.locks.request('userscript_rating_history_sync', { ifAvailable: true }, async (lock) => {
+            if (! lock) return;                    // another tab is already updating
+            const userId = await fetchUserId();
+            await syncHistory(await getHistoryDB(userId), userId);
+            didSync = true;
+        });
+    } catch (error) {
+        console.error('[Rating graph] update failed', error);
+        sync.error = (error && error.message) || 'unknown error';
+    } finally {
+        sync.running = false;
+        emitSync();
+        if (didSync) syncChannel.postMessage('synced');
+    }
+};
+
+// Update only when the data is older than minAgeMs, or when an earlier update was left unfinished
+const maybeSync = async (minAgeMs) => {
+    if (sync.running) return;
+    try {
+        const userId = await fetchUserId();
+        const state = await getSyncState(await getHistoryDB(userId));
+        if (state.jobs.length || Date.now() - state.lastSync >= minAgeMs) await runSync();
+    } catch (error) {
+        console.warn('[Rating graph] skipped update:', error && error.message);
+    }
+};
+
+/* ------------------------------------------------------------------ *
+ *  Daily aggregation: one point per day = rating at the end of that day
+ * ------------------------------------------------------------------ */
 
 const pad = n => String(n).padStart(2, '0');
 const dayKey = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -137,8 +383,8 @@ const modeToLabel = mode => {
 };
 
 const buildDaily = (games, mode) => {
-    const before = g => mode == 'overall' ? g.ourEloBefore : g.ourModeEloBefore;
-    const after = g => mode == 'overall' ? g.ourEloAfter : g.ourModeEloAfter;
+    const before = g => mode == 'overall' ? g.ratingBefore : g.modeRatingBefore;
+    const after = g => mode == 'overall' ? g.ratingAfter : g.modeRatingAfter;
 
     const byDay = new Map();
     for (const game of games) {
@@ -176,6 +422,10 @@ const buildDaily = (games, mode) => {
     }
     return { points, meta };
 };
+
+/* ------------------------------------------------------------------ *
+ *  Modal: styles and markup
+ * ------------------------------------------------------------------ */
 
 const MODAL_CSS = `
 :host { all: initial; }
@@ -266,7 +516,8 @@ header { display: flex; align-items: flex-start; gap: 28px; }
 .state a { color: ${ACCENT}; text-decoration: none; }
 .state a:hover { text-decoration: underline; }
 
-footer { display: flex; justify-content: flex-end; padding-top: 8px; font-size: 11px; color: rgba(255, 255, 255, 0.2); }
+footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 8px; font-size: 11px; color: rgba(255, 255, 255, 0.2); }
+.status { min-height: 1em; color: rgba(255, 255, 255, 0.38); }
 footer a { color: inherit; text-decoration: none; }
 footer a:hover { color: rgba(255, 255, 255, 0.5); }
 
@@ -315,12 +566,15 @@ const MODAL_HTML = `
       <div class="tip" data-el="tip"></div>
       <div class="state" data-el="state">Loading\u2026</div>
     </div>
-    <footer><a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">Charts by TradingView</a></footer>
+    <footer><span class="status" data-el="status"></span><a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">Charts by TradingView</a></footer>
   </div>
 </div>
 `;
 
-const updateMessages = new BroadcastChannel('userscript_duels_history_messages');
+/* ------------------------------------------------------------------ *
+ *  Modal: behaviour
+ * ------------------------------------------------------------------ */
+
 let activeModal = null;
 
 const closeModal = (reason) => activeModal?.close(reason);
@@ -329,7 +583,7 @@ const closeModalIfNavigated = () => {
     if (activeModal && activeModal.path !== location.pathname) activeModal.close('navigated');
 };
 
-const openModal = (partner = null) => {
+const openModal = () => {
     closeModal('reopened');
 
     const host = document.createElement('div');
@@ -361,15 +615,17 @@ const openModal = (partner = null) => {
         data: {},          // mode -> { points, meta }
         mode: 'overall',
         range: 'All',
-        refreshTimer: null,
+        empty: false,
     };
+
+    /* ---- helpers ---- */
+
     const setState = (html) => {
         el.state.hidden = html == null;
         if (html != null) el.state.innerHTML = html;
     };
 
     const titleFor = (mode) => {
-        if (partner) return 'Team rating';
         return mode == 'overall' ? 'Rating' : `${modeToLabel(mode)} rating`;
     };
 
@@ -458,6 +714,9 @@ const openModal = (partner = null) => {
         view.series.setData(d.points);
         requestAnimationFrame(() => applyRange(view.range || 'All'));
     };
+
+    /* ---- chart ---- */
+
     const createChart = () => {
         const LW = LightweightCharts;
         const muted = 'rgba(255, 255, 255, 0.38)';
@@ -467,6 +726,7 @@ const openModal = (partner = null) => {
             layout: {
                 background: { type: 'solid', color: 'transparent' },
                 textColor: muted,
+                attributionLogo: false,   // the footer link below satisfies the attribution requirement
                 fontFamily: FONT,
                 fontSize: 12,
             },
@@ -543,52 +803,76 @@ const openModal = (partner = null) => {
         el.chart.addEventListener('dblclick', () => applyRange(view.range || 'All'));
         el.chart.addEventListener('pointerleave', () => el.tip.classList.remove('on'));
     };
-    const load = async () => {
-        let db;
-        try {
-            db = await openDB();
-        } catch (e) {
-            setState(`Can\u2019t show the graph: the duels database is missing or outdated.<br>` +
-                     `Install <a href="${DUELS_STATISTICS_URL}" target="_blank" rel="noopener noreferrer">Head-to-head duels statistics</a> ` +
-                     `(version ${DATABASE_MIN_VERSION - 1}.0 or newer) and let it collect your games.`);
-            return;
-        }
 
-        let games;
+    /* ---- loading and update status ---- */
+
+    const escapeHtml = (text) => String(text).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+    const emptyStateHtml = () => {
+        if (sync.running) {
+            return 'Loading your duel history\u2026<br>' +
+                   (sync.added ? `${sync.added.toLocaleString()} games so far. ` : '') +
+                   'The first load can take several minutes.';
+        }
+        if (sync.error) return `Couldn\u2019t load your duel history.<br>${escapeHtml(sync.error)}`;
+        return 'No rated games to show yet.';
+    };
+
+    const updateStatus = () => {
+        let text = '';
+        if (sync.running) text = sync.added ? `Updating\u2026 ${sync.added.toLocaleString()} new` : 'Updating\u2026';
+        else if (sync.error) text = 'Couldn\u2019t update, will retry later';
+        el.status.textContent = text;
+        el.refresh.classList.toggle('spin', sync.running);
+        if (view.empty) setState(emptyStateHtml());
+    };
+
+    const load = async () => {
+        let records;
         try {
-            const userId = await fetchUserId();
-            games = await collectAllGames(db, userId, partner);
+            records = await loadGames();
         } catch (e) {
-            console.error('Rating graph: failed to load games', e);
-            setState('Couldn\u2019t load your games. Try refreshing the page.');
+            console.error('[Rating graph] failed to load games', e);
+            setState('Couldn\u2019t load your games. Make sure you are logged in and reload the page.');
             return;
         }
 
         view.data = {};
-        for (const mode of (partner ? ['overall'] : MODES)) {
-            const daily = buildDaily(games[mode], mode);
+        for (const mode of MODES) {
+            const games = mode == 'overall' ? records : records.filter(record => record.gameMode == mode);
+            const daily = buildDaily(games, mode);
             if (daily) view.data[mode] = daily;
         }
         if (! view.data.overall) {
-            setState('No rated games to show yet.');
+            view.empty = true;
+            setState(emptyStateHtml());
             return;
         }
 
+        view.empty = false;
         setState(null);
         if (! view.chart) createChart();
         if (! view.data[view.mode]) view.mode = 'overall';
         setMode(view.mode);
     };
 
-    const stopSpinner = () => {
-        clearTimeout(view.refreshTimer);
-        el.refresh.classList.remove('spin');
+    // Show new data when an update finishes; during the very first download, show what we have so far.
+    let wasRunning = sync.running;
+    let lastProgressLoad = 0;
+    const onSync = () => {
+        updateStatus();
+        if (wasRunning && ! sync.running) {
+            load();
+        } else if (sync.running && view.empty && sync.added > 0 && Date.now() - lastProgressLoad > 8000) {
+            lastProgressLoad = Date.now();
+            load();
+        }
+        wasRunning = sync.running;
     };
+    syncListeners.add(onSync);
 
-    const reload = async () => {
-        await load();
-        stopSpinner();
-    };
+    /* ---- events ---- */
+
     el.modes.addEventListener('click', (e) => {
         const button = e.target.closest('button[data-mode]');
         if (button && button.dataset.mode != view.mode) setMode(button.dataset.mode);
@@ -597,12 +881,7 @@ const openModal = (partner = null) => {
         const button = e.target.closest('button[data-range]');
         if (button) applyRange(button.dataset.range);
     });
-    el.refresh.addEventListener('click', () => {
-        el.refresh.classList.add('spin');
-        updateMessages.postMessage('refresh');
-        clearTimeout(view.refreshTimer);
-        view.refreshTimer = setTimeout(stopSpinner, 20000);
-    });
+    el.refresh.addEventListener('click', () => runSync());
     el.close.addEventListener('click', () => close('close button'));
 
     let pressedOnOverlay = false;
@@ -619,8 +898,9 @@ const openModal = (partner = null) => {
     document.addEventListener('keydown', onKeyDown, true);
 
     function close(reason = 'unknown') {
+        console.log('[Rating graph] closed:', reason);
         document.removeEventListener('keydown', onKeyDown, true);
-        stopSpinner();
+        syncListeners.delete(onSync);
         if (view.chart) {
             view.chart.remove();
             view.chart = null;
@@ -629,17 +909,25 @@ const openModal = (partner = null) => {
         if (activeModal === api) activeModal = null;
     }
 
-    const api = { close, reload, path: location.pathname };
+    const api = { close, reload: load, path: location.pathname };
     activeModal = api;
 
     requestAnimationFrame(() => overlay.classList.add('open'));
     el.close.focus();
+    console.log('[Rating graph] modal opened');
+    updateStatus();
     load();
+    maybeSync(MODAL_SYNC_INTERVAL_MS);
 };
 
-updateMessages.onmessage = (event) => {
-    if (event.data == 'stop' && activeModal) activeModal.reload();
+// Another tab finished updating the shared database
+syncChannel.onmessage = (event) => {
+    if (event.data == 'synced' && activeModal) activeModal.reload();
 };
+
+/* ------------------------------------------------------------------ *
+ *  Profile page integration: the button
+ * ------------------------------------------------------------------ */
 
 const BUTTON_GRADIENT = (alpha) =>
     `linear-gradient(oklch(0.806396 0.103763 288.819 / ${alpha}) 0%, oklch(0.66903 0.139642 286.276 / ${alpha}) 100%)`;
@@ -653,7 +941,7 @@ const BUTTON_SHADOW_PRESSED =
     'rgba(0, 0, 0, 0.3) 0px -0.75px 0px 0px inset';
 
 // Styled to match GeoGuessr's own secondary buttons
-const makeButton = (isTeam) => {
+const makeButton = () => {
     const button = document.createElement('button');
     button.type = 'button';
     button.dataset.ratingModalButton = '';
@@ -716,78 +1004,48 @@ const makeButton = (isTeam) => {
     button.addEventListener('blur', () => { button.style.outlineColor = 'rgba(0, 0, 0, 0)'; });
 
     const buttonLabel = document.createElement('span');
-    buttonLabel.textContent = `${isTeam ? 'Team r' : 'R'}ating graph`;
+    buttonLabel.textContent = 'Rating graph';
     button.append(buttonLabel);
     return button;
 };
 
-let lastPage = null;
 let graphButton = null;
-let graphLineBreak = null;
 
-const runOnProfilePage = async (partner = null) => {
+const runOnProfilePage = () => {
     // some styles are loaded later
-    if ((! partner) && ! cn('profile-v2', '_buttons')) return;
-    if (partner && ! cn('index', '_actions')) return;
+    if (! cn('profile-v2', '_buttons')) return;
+    const buttonContainer = document.querySelector(`.${cn('profile-v2', '_buttons')}`);
+    if (! buttonContainer) return;
+    if (graphButton && buttonContainer.contains(graphButton)) return;   // already in place
 
-    navigator.locks.request('userscript_duels_graph', async () => {
-        let buttonContainer = null;
-        if (! partner) buttonContainer = document.querySelector(`.${cn('profile-v2', '_buttons')}`);
-        else buttonContainer = document.querySelector(`.${cn('index', '_actions')}`);
-        if (! buttonContainer) return;
-
-        if (lastPage == location.pathname) return;
-        lastPage = location.pathname;
-
-        if (graphButton) {
-            graphLineBreak?.remove();
-            graphButton.remove();
-            graphButton = null;
-            graphLineBreak = null;
+    if (graphButton) graphButton.remove();
+    graphButton = makeButton();
+    buttonContainer.insertAdjacentElement('afterbegin', graphButton);
+    graphButton.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        console.log('[Rating graph] button clicked');
+        try {
+            openModal();
+        } catch (e) {
+            console.error('[Rating graph] failed to open', e);
         }
-        closeModalIfNavigated();
-
-        openDB().then(async (db) => {
-            if (partner && db.version < DATABASE_MIN_TEAM_DUELS_VERSION) return;
-
-            const userId = await fetchUserId();
-            const latest = await extremalGameDate(db, userId, true, partner);
-
-            graphButton = makeButton(partner != null);
-            buttonContainer.insertAdjacentElement('afterbegin', graphButton);
-            if (partner) {
-                buttonContainer.style.gap = '0.5rem 1rem';
-                graphLineBreak = document.createElement('div');
-                graphLineBreak.style.cssText = 'flex-basis: 100%; height: 0';
-                graphButton.insertAdjacentElement('afterend', graphLineBreak);
-            }
-            graphButton.addEventListener('click', (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                try {
-                    openModal(partner);
-                } catch (e) {
-                    console.error('[Rating graph modal] failed to open', e);
-                }
-            });
-        }).catch((e) => {
-            if (e) console.warn('Rating graph:', e);
-        });
     });
 };
 
-const run = async () => {
+const run = () => {
     if (location.pathname.match(/^\/(..\/)?me\/profile$/)) {
-        scanStyles().then(runOnProfilePage);
-    } else if (location.pathname.match(/^\/(..\/)?user/)) {
-        const partner = location.pathname.split('/').pop();
-        scanStyles().then(runOnProfilePage(partner));
+        scanStyles().then(() => runOnProfilePage()).catch(() => {});
     } else {
-        lastPage = null;
+        graphButton = null;
         closeModalIfNavigated();
     }
 };
 new MutationObserver(run).observe(document.body, { subtree: true, childList: true });
 run();
+
+// Keep the history up to date in the background (at most once an hour, never in two tabs at once)
+setTimeout(() => maybeSync(AUTO_SYNC_INTERVAL_MS), 5000);
+setInterval(() => maybeSync(AUTO_SYNC_INTERVAL_MS), 15 * 60 * 1000);
 
 })();
